@@ -1,3 +1,4 @@
+import { invalidateOnWrite } from './shared/utils/shortCache'
 import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
@@ -50,6 +51,8 @@ export function createApp() {
   app.use(redactSensitiveResponse)
   // Biometric terminals (ZKTeco, eSSL and the like) push plain text, so this sits before the JSON and form parsers
   if (process.env.DB_PROVIDER === 'mongo') app.use('/iclock', require('./modules/devices/adms.router').admsRouter)
+  // Hikvision face terminals post their events here (JSON, XML or multipart with a photo)
+  if (process.env.DB_PROVIDER === 'mongo') app.use('/hik', require('./modules/devices/hikvision.router').hikvisionRouter)
   app.use(express.json({ limit: '10mb' }))
   app.use(express.urlencoded({ extended: true }))
 
@@ -57,6 +60,7 @@ export function createApp() {
     app.use(morgan('dev'))
   }
 
+  app.use('/api/v1', invalidateOnWrite) // any change in a company clears its short-lived saved answers (see shortCache)
   app.use(healthRouter())
 
   // MongoDB mode only: the few routes that sit inline in the Postgres routers (pay groups, legal entities, flexi check)
