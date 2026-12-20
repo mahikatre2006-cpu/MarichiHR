@@ -33,9 +33,13 @@ payrollExtrasRouter.get('/settings', asyncHandler(async (req, res) => {
   const p = await payrollPrefs(req.user!.tenantId)
   ok(res, { ...p, canChangeApprovals: has(req, 'system_admin'), payrollAdmins: await mongoose.connection.collection('users').countDocuments({ tenantId: req.user!.tenantId, active: true, 'userRoles.roleName': 'payroll_admin' } as any) })
 }))
-payrollExtrasRouter.put('/settings', validate(z.object({ body: z.object({ changeLimitPct: z.number().min(1).max(100).optional(), approvals: z.enum(['one', 'two']).optional(), blockFinalise: z.boolean().optional() }).strict() })), asyncHandler(async (req, res) => {
+payrollExtrasRouter.put('/settings', validate(z.object({ body: z.object({ changeLimitPct: z.number().min(1).max(100).optional(), approvals: z.enum(['one', 'two']).optional(), blockFinalise: z.boolean().optional(), signoffPct: z.number().int().min(0).max(1000).optional() }).strict() })), asyncHandler(async (req, res) => {
   const { tenantId, userId } = req.user!
-  const { changeLimitPct, approvals, blockFinalise } = req.body
+  const { changeLimitPct, approvals, blockFinalise, signoffPct } = req.body
+  if (signoffPct !== undefined) {
+    if (!has(req, 'system_admin')) throw new AppError('Only a System admin can change how big a pay rise may be before it needs their sign-off', 403)
+    await Tenant.updateOne({ _id: tenantId }, { $set: { salarySignoffPct: signoffPct } })
+  }
   if (blockFinalise !== undefined) {
     if (!has(req, 'payroll_admin', 'system_admin')) throw new AppError('Only a Payroll admin or System admin can change this', 403)
     await Tenant.updateOne({ _id: tenantId }, { $set: { payrollBlockFinalise: blockFinalise } })
@@ -50,7 +54,7 @@ payrollExtrasRouter.put('/settings', validate(z.object({ body: z.object({ change
     if (open) throw new AppError('Finish or reopen the payroll runs that are in progress first, then change this', 409)
     await Tenant.updateOne({ _id: tenantId }, { $set: { payrollApprovals: approvals } })
   }
-  await AuditLog.create({ tenantId, userId, action: 'PAYROLL_SETTINGS_CHANGED', entityType: 'tenant', entityId: tenantId, newValue: { changeLimitPct, approvals, blockFinalise } })
+  await AuditLog.create({ tenantId, userId, action: 'PAYROLL_SETTINGS_CHANGED', entityType: 'tenant', entityId: tenantId, newValue: { changeLimitPct, approvals, blockFinalise, signoffPct } })
   ok(res, await payrollPrefs(tenantId))
 }))
 
@@ -141,6 +145,14 @@ payrollExtrasRouter.get('/cycles/:id/precheck', validate(z.object({ params: idp 
       add('ids', 'NRC and NAPSA numbers', lacking.length ? `${noNrc.length} people have no NRC number and ${noSsn.length} have no NAPSA number. They are still paid, but the NAPSA and ZRA returns will have gaps for them.` : 'Everyone has an NRC and a NAPSA number.', 'check', lacking.length, pick(lacking, (e) => [noNrc.includes(e) ? 'no NRC' : '', noSsn.includes(e) ? 'no NAPSA number' : ''].filter(Boolean).join(', ')))
       const en = tn.employerNumbers ?? {}, missing = [!en.tpin && 'TPIN', !en.napsa && 'NAPSA employer number', !en.nhima && 'NHIMA employer number'].filter(Boolean) as string[]
       add('employer', 'Your company numbers', missing.length ? `Missing: ${missing.join(', ')}. They are printed on the statutory returns.` : 'TPIN, NAPSA and NHIMA numbers are on file.', 'check', missing.length, [], { label: 'Add them in Settings, Payroll', path: '/settings/payroll' })
+    }
+    // Rates payroll uses that nobody has confirmed with the authority yet: say so, in words
+    if (tn?.primaryCountry) {
+      const rows: any[] = await col('statutory_tables').find({ country: tn.primaryCountry, effectiveFrom: { $lte: c.payPeriodEnd } } as any).sort({ effectiveFrom: -1 }).toArray()
+      const latest = new Map<string, any>()
+      for (const r of rows) if (!r.tenantId && !latest.has(r.code)) latest.set(r.code, r)
+      const open = [...latest.values()].filter((r) => r.verified === false && !/WHT|MIN_WAGE|GRATUITY/.test(r.code))
+      add('rates', 'Tax and contribution rates', open.length ? `${open.map((r) => r.name || r.code).join(', ')} ${open.length === 1 ? 'has' : 'have'} not been confirmed with the authority yet. Payslips use the best published figure. Ask your accountant to check it before you pay.` : 'All the rates used are confirmed against the authority.', 'info', open.length, [], { label: 'See the rates and where each comes from', path: '/tax' })
     }
     const joiners = paid.filter((e) => e.hireDate && e.hireDate >= c.payPeriodStart && e.hireDate <= c.payPeriodEnd)
     add('joiners', 'New people this period', 'They are paid for the days they worked.', 'info', joiners.length, pick(joiners, (e) => `Started ${dstr(e.hireDate)}`))
