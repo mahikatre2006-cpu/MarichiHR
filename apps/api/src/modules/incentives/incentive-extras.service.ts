@@ -250,12 +250,17 @@ export async function checkBudget(u: AccessUser, amount: number) {
   return b
 }
 // After the nomination is saved: two nominations at once could both have passed the check above, so count again with this one in
-export async function assertWithinBudgetAfter(u: AccessUser) {
+export async function assertWithinBudgetAfter(u: AccessUser, createdId: string) {
   if (has(u, 'hr_admin') || !u.employeeId) return
   const today = new Date(`${day(new Date())}T00:00:00Z`)
   const b = await prisma.incentiveBudget.findFirst({ where: { tenantId: u.tenantId, managerEmployeeId: u.employeeId, periodStart: { lte: today }, periodEnd: { gte: today } } })
   if (!b) return
-  const { used } = await usedBy(u.tenantId, u.userId, b.periodStart, b.periodEnd)
+  // count in a fixed order (time, then id) up to and including this nomination: of two made at once, the later one is the one that does not fit
+  const end = new Date(b.periodEnd.getTime() + 86_400_000)
+  const rows = await prisma.incentive.findMany({ where: { tenantId: u.tenantId, nominatedByUserId: u.userId, status: { in: ['nominated', 'approved', 'posted'] }, createdAt: { gte: b.periodStart, lt: end } }, select: { id: true, amount: true, createdAt: true } })
+  rows.sort((x: any, y: any) => +x.createdAt - +y.createdAt || (x.id < y.id ? -1 : 1))
+  let used = 0
+  for (const r of rows) { used += Number(r.amount); if (r.id === createdId) break }
   if (used > Number(b.amount) + 0.001) throw new AppError('That is over your incentive budget: another nomination was made at the same moment.', 400)
 }
 export async function budgetAlerts(u: AccessUser, budgetId: string) {
@@ -298,6 +303,9 @@ export async function awardKudosPoints(tenantId: string, kudosId: string, toEmpl
   if (!k) return
   const recent = await prisma.kudos.findMany({ where: { tenantId, fromUserId: k.fromUserId, toEmployeeId, id: { not: k.id }, createdAt: { gte: new Date(k.createdAt.getTime() - 30 * 86_400_000) } }, select: { id: true } })
   if (recent.length && (await prisma.kudosPoint.count({ where: { tenantId, kudosId: { in: recent.map((r) => r.id) } } }))) return
+  // points count for the first 5 kudos a person receives in a month (kudos still show on the wall after that)
+  const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1))
+  if ((await prisma.kudosPoint.count({ where: { tenantId, employeeId: toEmployeeId, reason: 'Kudos received', createdAt: { gte: monthStart } } })) >= 5) return
   const expiresAt = s.pointsExpireMonths > 0 ? new Date(Date.now() + s.pointsExpireMonths * 30.44 * 86_400_000) : null
   await prisma.kudosPoint.create({ data: { tenantId, employeeId: toEmployeeId, points: s.kudosPoints, reason: 'Kudos received', kudosId, expiresAt } }).catch(() => null)
 }
